@@ -227,6 +227,7 @@ static void applyView(bool active, bool force)
 
   core_updateKeyboardGrab();
   g_cursor.warpState = WARP_STATE_ON;
+  core_syncSystemCursor();
 }
 
 void core_invalidatePointer(bool detectInView)
@@ -273,6 +274,7 @@ void core_setCursorInView(bool enable)
 
   g_cursor.viewReq = enable;
   applyView(enable, false);
+  core_syncSystemCursor();
 }
 
 void core_handleGrabEvent(bool active)
@@ -380,6 +382,8 @@ void core_setGrabQuiet(bool enable)
       core_alignToGuest();
     }
   }
+
+  core_syncSystemCursor();
 }
 
 bool core_warpPointer(int x, int y, bool exiting)
@@ -626,6 +630,7 @@ done:
       g_state.rotate, g_params.winRotate, g_state.border.left,
       g_state.border.top, g_state.border.right, g_state.border.bottom,
       g_state.posInfoValid);
+  core_syncSystemCursor();
   app_updateMouseState();
   atomic_fetch_add(&g_state.lgrResize, 1);
 }
@@ -699,6 +704,132 @@ bool core_startVideoThreads(void)
     return false;
   }
   return true;
+}
+
+static bool systemCursorSupported(void)
+{
+  return g_params.systemCursor &&
+    g_state.ds &&
+    g_state.ds->setGuestCursor &&
+    g_state.ds->showGuestCursor;
+}
+
+static int systemCursorRotate(void)
+{
+  return (g_state.rotate + g_params.winRotate) % LG_ROTATE_MAX;
+}
+
+static float systemCursorScale(void)
+{
+  if (g_state.dstRect.w <= 0 || g_state.dstRect.h <= 0 ||
+      g_state.srcSize.x <= 0 || g_state.srcSize.y <= 0)
+    return 1.0f;
+
+  const int srcWidth  = systemCursorRotate() & 1 ?
+    g_state.srcSize.y : g_state.srcSize.x;
+  const int srcHeight = systemCursorRotate() & 1 ?
+    g_state.srcSize.x : g_state.srcSize.y;
+
+  const float scaleX = (float)g_state.dstRect.w / (float)srcWidth;
+  const float scaleY = (float)g_state.dstRect.h / (float)srcHeight;
+  return scaleX < scaleY ? scaleX : scaleY;
+}
+
+bool core_setGuestCursorImage(const LG_RendererCursor type,
+    int width, int height, int pitch, const uint8_t * data,
+    int hotspotX, int hotspotY)
+{
+  if (!systemCursorSupported() || !data)
+    return false;
+
+  size_t size;
+  if (!lg_rendererCursorValidate(type, width, height, pitch, &size))
+    return false;
+
+  LG_DSCursorImage image =
+  {
+    .width     = width,
+    .height    = height,
+    .pitch     = pitch,
+    .data      = data,
+    .hotspotX  = hotspotX,
+    .hotspotY  = hotspotY,
+    .scale     = systemCursorScale(),
+    .pixelScale = g_state.windowScale > 0.0 ? g_state.windowScale : 1.0f,
+    .rotate    = systemCursorRotate(),
+  };
+
+  switch (type)
+  {
+    case LG_CURSOR_COLOR:
+      image.type = LG_DS_CURSOR_COLOR;
+      break;
+
+    case LG_CURSOR_MONOCHROME:
+      image.type = LG_DS_CURSOR_MONOCHROME;
+      break;
+
+    case LG_CURSOR_MASKED_COLOR:
+      image.type = LG_DS_CURSOR_MASKED_COLOR;
+      break;
+
+    default:
+      return false;
+  }
+
+  LG_LOCK(g_state.systemCursorLock);
+  const bool result = g_state.ds->setGuestCursor(&image);
+  LG_UNLOCK(g_state.systemCursorLock);
+
+  atomic_store_explicit(&g_cursor.systemImageValid, result,
+      memory_order_release);
+  return result;
+}
+
+static void setSystemCursorActive(bool active)
+{
+  const bool previous = atomic_exchange_explicit(
+      &g_cursor.systemActive, active, memory_order_acq_rel);
+  if (previous != active)
+    app_invalidateWindow(false);
+}
+
+void core_clearGuestCursorImage(void)
+{
+  atomic_store_explicit(
+      &g_cursor.systemImageValid, false, memory_order_release);
+  core_syncSystemCursor();
+}
+
+void core_syncSystemCursor(void)
+{
+  if (!systemCursorSupported())
+  {
+    setSystemCursorActive(false);
+    return;
+  }
+
+  const bool show =
+    core_inputEnabled() &&
+    !g_cursor.grab &&
+    !app_isOverlayMode() &&
+    g_cursor.inWindow &&
+    g_cursor.inView &&
+    g_state.focused &&
+    g_cursor.guest.valid &&
+    atomic_load_explicit(
+        &g_cursor.systemImageValid, memory_order_acquire);
+
+  LG_LOCK(g_state.systemCursorLock);
+  const bool result = show ?
+    g_state.ds->showGuestCursor(true, g_cursor.guest.visible,
+        systemCursorScale(),
+        g_state.windowScale > 0.0 ? (float)g_state.windowScale : 1.0f,
+        systemCursorRotate()) :
+    g_state.ds->showGuestCursor(false, false, 0.0f, 0.0f, 0);
+  LG_UNLOCK(g_state.systemCursorLock);
+
+  setSystemCursorActive(result && show);
 }
 
 void core_handleGuestMouseUpdate(void)

@@ -111,6 +111,21 @@ struct X11DSState
   struct Border border;
 
   Cursor cursors[LG_POINTER_COUNT];
+  LG_DSPointer pointer;
+
+  LG_Lock          guestCursorLock;
+  LG_DSCursorImage guestCursorImage;
+  uint8_t        * guestCursorData;
+  size_t           guestCursorDataSize;
+  Cursor           guestCursor;
+  bool             guestCursorValid;
+  bool             guestCursorActive;
+  bool             guestCursorVisible;
+  bool             guestCursorDirty;
+  bool             guestCursorApplied;
+  bool             guestCursorShownVisible;
+  float            guestCursorAppliedScale;
+  int              guestCursorAppliedRotate;
 
   XIM xim;
   XIC xic;

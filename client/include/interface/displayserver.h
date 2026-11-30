@@ -103,6 +103,42 @@ LG_DSWaitFrameResult;
 
 #define LG_POINTER_COUNT (LG_POINTER_NOT_ALLOWED + 1)
 
+/* Cursor payloads accepted by setGuestCursor. The values intentionally mirror
+ * LG_RendererCursor without making the display server interface depend on the
+ * renderer interface. */
+typedef enum LG_DSCursorType
+{
+  LG_DS_CURSOR_COLOR,
+  LG_DS_CURSOR_MONOCHROME,
+  LG_DS_CURSOR_MASKED_COLOR
+}
+LG_DSCursorType;
+
+typedef struct LG_DSCursorImage
+{
+  LG_DSCursorType type;
+
+  /* Raw cursor payload, as delivered by the transport. */
+  int         width;
+  int         height;
+  int         pitch;
+  const uint8_t * data;
+
+  /* Hotspot in guest pixels. */
+  int hotspotX;
+  int hotspotY;
+
+  /* Cursor pixels per guest pixel in window coordinates. */
+  float scale;
+
+  /* Physical pixels per window coordinate (HiDPI scale factor). */
+  float pixelScale;
+
+  /* Combined guest/client rotation, as an LG_RendererRotate value. */
+  int rotate;
+}
+LG_DSCursorImage;
+
 typedef void (*LG_DSEventCallback)(void * opaque);
 
 typedef struct LG_DSEventSource
@@ -210,6 +246,18 @@ struct LG_DisplayServerOps
   /* dm specific cursor implementations */
   void (*guestPointerUpdated)(double x, double y, double localX, double localY);
   void (*setPointer)(LG_DSPointer pointer);
+
+  /* Optional native guest cursor support. setGuestCursor() stores a copy of
+   * the supplied image and uses it the next time the cursor is shown.
+   * showGuestCursor() selects between that image and the regular UI cursor.
+   * When show is true, visible controls whether the guest image or a fully
+   * transparent cursor is presented. scale, pixelScale and rotate describe the
+   * current client geometry and may change between calls. Both functions must
+   * be called from the thread that owns the display server's cursor state (the
+   * client serializes these calls). */
+  bool (*setGuestCursor)(const LG_DSCursorImage * image);
+  bool (*showGuestCursor)(bool show, bool visible, float scale,
+      float pixelScale, int rotate);
   void (*grabKeyboard)(void);
   void (*ungrabKeyboard)(void);
   /* (un)grabPointer is used to toggle cursor tracking/confine in normal mode */

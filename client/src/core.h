@@ -22,6 +22,9 @@
 #define _H_LG_CORE_
 
 #include <stdbool.h>
+#include <stdint.h>
+
+#include "interface/renderer.h"
 
 bool core_inputEnabled(void);
 void core_updateKeyboardLEDsSync(void);
@@ -39,6 +42,11 @@ bool core_isValidPointerPos(int x, int y);
 bool core_startVideoThreads(void);
 void core_stopVideoThreads(void);
 void core_handleGuestMouseUpdate(void);
+bool core_setGuestCursorImage(const LG_RendererCursor type,
+    int width, int height, int pitch, const uint8_t * data,
+    int hotspotX, int hotspotY);
+void core_syncSystemCursor(void);
+void core_clearGuestCursorImage(void);
 void core_handleMouseAbsolute(void);
 void core_handleMousePosition(double x, double y);
 void core_handleMouseGrabbed(double ex, double ey);

@@ -378,6 +378,13 @@ static struct Option options[] =
   },
   {
     .module         = "input",
+    .name           = "systemCursor",
+    .description    = "Use the system cursor to display the guest cursor instead of drawing it with OpenGL",
+    .type           = OPTION_TYPE_BOOL,
+    .value.x_bool   = true,
+  },
+  {
+    .module         = "input",
     .name           = "mouseSens",
     .description    = "Initial mouse sensitivity when in capture mode (-9 to 9)",
     .type           = OPTION_TYPE_INT,
@@ -701,6 +708,7 @@ bool config_load(int argc, char * argv[])
   g_params.escapeKey              = option_get_int ("input", "escapeKey"             );
   g_params.ignoreWindowsKeys      = option_get_bool("input", "ignoreWindowsKeys"     );
   g_params.hideMouse              = option_get_bool("input", "hideCursor"            );
+  g_params.systemCursor           = option_get_bool("input", "systemCursor"         );
   g_params.mouseSens              = option_get_int ("input", "mouseSens"             );
   g_params.mouseSmoothing         = option_get_bool("input", "mouseSmoothing"        );
   g_params.rawMouse               = option_get_bool("input", "rawMouse"              );

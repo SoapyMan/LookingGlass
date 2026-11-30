@@ -68,6 +68,7 @@ bool app_isCaptureMode(void);
 bool app_isCaptureOnlyMode(void);
 bool app_isFormatValid(void);
 bool app_isOverlayMode(void);
+bool app_isSystemCursorActive(void);
 uint64_t app_mouseSeq(void);
 void app_mouseTrace(const char * file, unsigned int line,
     const char * function, uint64_t seq, const char * format, ...)

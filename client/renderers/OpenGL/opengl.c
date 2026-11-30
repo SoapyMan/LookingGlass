@@ -31,6 +31,7 @@
 #include "cimgui.h"
 #include "cimgui_impl.h"
 
+#include "app.h"
 #include "common/debug.h"
 #include "common/option.h"
 #include "common/framebuffer.h"
@@ -1503,7 +1504,7 @@ static bool drawFrame(struct Inst * this,
 
 static void drawMouse(struct Inst * this)
 {
-  if (!this->mouseVisible)
+  if (!this->mouseVisible || app_isSystemCursorActive())
     return;
 
   glPushMatrix();

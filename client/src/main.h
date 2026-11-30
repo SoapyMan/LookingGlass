@@ -112,6 +112,7 @@ struct AppState
   LG_Lock                   videoPayloadLock;
   LG_Lock                   videoSourceLock;
   LG_Lock                   videoSplashLock;
+  LG_Lock                   systemCursorLock;
   bool                      videoGeometryDirty;
 
   atomic_bool fallbackEndpointMismatch;
@@ -217,6 +218,7 @@ struct AppParams
   bool                 clipboardToLocal;
   bool                 scaleMouseInput;
   bool                 hideMouse;
+  bool                 systemCursor;
   bool                 ignoreQuit;
   bool                 noScreensaver;
   bool                 autoScreensaver;
@@ -330,6 +332,12 @@ struct CursorState
 
   /* true if the cursor needs re-drawing/updating */
   atomic_bool redraw;
+
+  /* true when the display server has a valid guest cursor image */
+  atomic_bool systemImageValid;
+
+  /* true when the display server is presenting the guest cursor natively */
+  atomic_bool systemActive;
 
   /* true if the cursor movements should be scaled */
   bool useScale;

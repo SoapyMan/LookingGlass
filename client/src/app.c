@@ -172,6 +172,11 @@ bool app_isOverlayMode(void)
   return result;
 }
 
+bool app_isSystemCursorActive(void)
+{
+  return atomic_load_explicit(&g_cursor.systemActive, memory_order_acquire);
+}
+
 void app_updateCursorPos(double x, double y)
 {
   if (evdev_isPointerExclusive())
@@ -318,6 +323,7 @@ void app_handleFocusEvent(bool focused)
   }
   g_cursor.realign = true;
   g_state.ds->realignPointer();
+  core_syncSystemCursor();
 }
 
 void app_handleEnterEvent(bool entered)

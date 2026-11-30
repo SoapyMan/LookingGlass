@@ -189,6 +189,10 @@ static void lgInit(void)
   g_cursor.exit          = false;
   g_cursor.surfaceExit   = false;
   g_cursor.guest.valid   = false;
+  atomic_store_explicit(
+      &g_cursor.systemImageValid, false, memory_order_release);
+  atomic_store_explicit(
+      &g_cursor.systemActive, false, memory_order_release);
 
   // if guest input is not in use, hide the local cursor
   if ((!lgInput_available() && g_params.hideMouse) || !g_params.showCursorDot)
@@ -1348,6 +1352,12 @@ int main_cursorThread(void * unused)
           sourceGeneration, visible, x, y, hx, hy);
     LG_UNLOCK(g_state.videoSourceLock);
 
+    if (pointer.flags & LG_TRANSPORT_POINTER_SHAPE)
+      core_setGuestCursorImage(cursorType, pointer.width, pointer.height,
+          pointer.pitch, pointer.shape, pointer.hx, pointer.hy);
+    if (sourceApplied)
+      core_syncSystemCursor();
+
     if (sourceApplied)
     {
       if (!wasValid && valid && core_inputEnabled())
@@ -1855,11 +1865,17 @@ static void videoSourceClearCursor(LG_VideoSource source)
   state->cursorStateValid = false;
   state->cursorVisible    = false;
   state->cursorWhiteLevel = 0;
-  if (atomic_load_explicit(
-        &g_state.videoSourceApplied, memory_order_acquire) == source)
+  const bool applied = atomic_load_explicit(
+      &g_state.videoSourceApplied, memory_order_acquire) == source;
+  if (applied)
     g_cursor.guest.valid = false;
   renderQueue_sourceClearCursor(renderQueueSource(source));
   LG_UNLOCK(g_state.videoSourceLock);
+
+  if (applied)
+    core_clearGuestCursorImage();
+  else
+    core_syncSystemCursor();
 }
 
 static bool videoComponentStatusChanged(atomic_bool * available,
@@ -2268,6 +2284,7 @@ static void videoSourceApplied(void * opaque, RenderQueueSource queueSource,
   lgInput_useTransport(!fallback);
   overlayStatus_set(LG_USER_STATUS_SPICE, fallback);
   atomic_store_explicit(&g_cursor.redraw, true, memory_order_release);
+  core_syncSystemCursor();
   app_invalidateWindow(false);
   app_updateMouseState();
   app_refreshVideoSource();
@@ -2489,6 +2506,12 @@ static void swSurfacePointer(LG_VideoSource source,
     renderQueue_sourceCursorState(renderQueueSource(source), generation,
         visible, x, y, hx, hy);
   LG_UNLOCK(g_state.videoSourceLock);
+
+  if (pointer->flags & LG_TRANSPORT_POINTER_SHAPE)
+    core_setGuestCursorImage(type, pointer->width, pointer->height,
+        pointer->pitch, pointer->shape, pointer->hx, pointer->hy);
+  if (sourceApplied)
+    core_syncSystemCursor();
 
   if (sourceApplied)
   {
@@ -3691,6 +3714,7 @@ static int lg_run(void)
   LG_LOCK_INIT(g_state.videoPayloadLock);
   LG_LOCK_INIT(g_state.videoSourceLock);
   LG_LOCK_INIT(g_state.videoSplashLock);
+  LG_LOCK_INIT(g_state.systemCursorLock);
   renderQueue_init();
   renderQueue_setSourceFns(
       videoSourcePrepare, videoSourceReject, videoSourceApplied, NULL);

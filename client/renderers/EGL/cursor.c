@@ -19,6 +19,7 @@
  */
 
 #include "cursor.h"
+#include "app.h"
 #include "common/debug.h"
 #include "common/locking.h"
 #include "common/option.h"
@@ -379,6 +380,11 @@ struct CursorState egl_cursorRender(EGL_Cursor * cursor,
 {
   if (logicalDeferred)
     *logicalDeferred = false;
+
+  /* The display server is presenting the guest cursor natively, it must not
+   * also be composited into the guest frame. */
+  if (app_isSystemCursorActive())
+    return (struct CursorState) { .visible = false };
 
   if (!cursor->visible)
     return (struct CursorState) { .visible = false };

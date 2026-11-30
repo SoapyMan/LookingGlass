@@ -20,8 +20,10 @@
 
 #define _GNU_SOURCE
 #include "wayland.h"
+#include "interface/cursor.h"
 
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <errno.h>
@@ -40,6 +42,19 @@
           "wl.cursor." fmt, ##__VA_ARGS__); \
   } \
   while (0)
+
+struct WaylandCursorBuffer
+{
+  struct wl_buffer * buffer;
+  void             * data;
+  size_t             size;
+  atomic_bool        released;
+  struct WaylandCursorBuffer * next;
+};
+
+static void waylandSetPointerLocked(LG_DSPointer pointer);
+static bool waylandShowGuestCursorLocked(bool show, bool visible,
+    float scale, float pixelScale, int rotate);
 
 static const uint32_t cursorBitmap[] = {
   0x000000, 0x000000, 0x000000, 0x000000,
@@ -148,11 +163,14 @@ static void reloadCursors(void)
 
 bool waylandCursorInit(void)
 {
+  LG_LOCK_INIT(wlWm.guestCursorLock);
   if (!wlWm.compositor)
   {
     DEBUG_ERROR("Compositor missing wl_compositor, will not proceed");
     return false;
   }
+
+  wlWm.guestCursorSurface = wl_compositor_create_surface(wlWm.compositor);
 
   wlWm.cursorSquareBuffer = createSquareCursorBuffer();
   if (wlWm.cursorSquareBuffer)
@@ -190,6 +208,21 @@ void waylandCursorFree(void)
     wl_cursor_theme_destroy(wlWm.cursorTheme);
   if (wlWm.cursorSquareBuffer)
     wl_buffer_destroy(wlWm.cursorSquareBuffer);
+
+  if (wlWm.guestCursorSurface)
+    wl_surface_destroy(wlWm.guestCursorSurface);
+
+  struct WaylandCursorBuffer * entry = wlWm.guestCursorBuffers;
+  while (entry)
+  {
+    struct WaylandCursorBuffer * next = entry->next;
+    wl_buffer_destroy(entry->buffer);
+    munmap(entry->data, entry->size);
+    free(entry);
+    entry = next;
+  }
+  free(wlWm.guestCursorData);
+  wlWm.guestCursorData = NULL;
 }
 
 void waylandCursorScaleChange(void)
@@ -210,6 +243,8 @@ void waylandCursorScaleChange(void)
     return;
   }
 
+  LG_LOCK(wlWm.guestCursorLock);
+
   struct wl_surface * old[LG_POINTER_COUNT];
   memcpy(old, wlWm.cursors, sizeof(old));
   memset(wlWm.cursors, 0, sizeof(wlWm.cursors));
@@ -225,16 +260,29 @@ void waylandCursorScaleChange(void)
   wlWm.cursorScale = newScale;
   reloadCursors();
 
-  waylandSetPointer(wlWm.cursorId);
+  const bool guestCursor = wlWm.guestCursorActive;
+  waylandSetPointerLocked(wlWm.cursorId);
+  if (guestCursor)
+    waylandShowGuestCursorLocked(true, wlWm.guestCursorVisible,
+        wlWm.guestCursorImage.scale, wlWm.guestCursorImage.pixelScale,
+        wlWm.guestCursorImage.rotate);
+
+  LG_UNLOCK(wlWm.guestCursorLock);
 
   for (int i = 0; i < LG_POINTER_COUNT; ++i)
     if (old[i])
       wl_surface_destroy(old[i]);
 }
 
-void waylandSetPointer(LG_DSPointer pointer)
+static void waylandSetPointerLocked(LG_DSPointer pointer)
 {
-  wlWm.cursorId   = pointer;
+  wlWm.cursorId = pointer;
+  if (wlWm.guestCursorActive)
+  {
+    wlWm.guestCursorActive  = false;
+    wlWm.guestCursorApplied = false;
+  }
+
   wlWm.cursor     = wlWm.cursors[pointer];
   wlWm.cursorHotX = wlWm.cursorHot[pointer].x;
   wlWm.cursorHotY = wlWm.cursorHot[pointer].y;
@@ -243,4 +291,319 @@ void waylandSetPointer(LG_DSPointer pointer)
       wlWm.cursorScale, wlWm.input.pointerInSurface);
   if (wlWm.pointer)
     wl_pointer_set_cursor(wlWm.pointer, wlWm.pointerEnterSerial, wlWm.cursor, wlWm.cursorHotX, wlWm.cursorHotY);
+}
+
+void waylandSetPointer(LG_DSPointer pointer)
+{
+  LG_LOCK(wlWm.guestCursorLock);
+  waylandSetPointerLocked(pointer);
+  LG_UNLOCK(wlWm.guestCursorLock);
+}
+
+static void guestCursorBufferRelease(void * data, struct wl_buffer * buffer)
+{
+  struct WaylandCursorBuffer * entry = data;
+  atomic_store_explicit(
+      &entry->released, true, memory_order_release);
+}
+
+static const struct wl_buffer_listener guestCursorBufferListener =
+{
+  .release = guestCursorBufferRelease,
+};
+
+static void guestCursorBufferSweep(void)
+{
+  struct WaylandCursorBuffer ** link = &wlWm.guestCursorBuffers;
+  while (*link)
+  {
+    struct WaylandCursorBuffer * entry = *link;
+    if (!atomic_load_explicit(
+          &entry->released, memory_order_acquire))
+    {
+      link = &entry->next;
+      continue;
+    }
+
+    if (entry->buffer == wlWm.guestCursorBuffer)
+    {
+      link = &entry->next;
+      continue;
+    }
+
+    *link = entry->next;
+    wl_buffer_destroy(entry->buffer);
+    munmap(entry->data, entry->size);
+    free(entry);
+  }
+}
+
+static struct wl_buffer * guestCursorBufferCreate(
+    const LG_CursorBitmap * bitmap)
+{
+  const size_t stride = (size_t)bitmap->width * sizeof(uint32_t);
+  const size_t size   = stride * (size_t)bitmap->height;
+
+  int fd = memfd_create("lg-guest-cursor", 0);
+  if (fd < 0)
+  {
+    DEBUG_ERROR("Failed to create the guest cursor shared memory: %d",
+        errno);
+    return NULL;
+  }
+
+  if (ftruncate(fd, size) < 0)
+  {
+    DEBUG_ERROR("Failed to size the guest cursor shared memory: %d",
+        errno);
+    close(fd);
+    return NULL;
+  }
+
+  void * data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (data == MAP_FAILED)
+  {
+    DEBUG_ERROR("Failed to map the guest cursor shared memory: %d", errno);
+    close(fd);
+    return NULL;
+  }
+
+  memcpy(data, bitmap->pixels, size);
+
+  struct wl_shm_pool * pool = wl_shm_create_pool(wlWm.shm, fd, size);
+  if (!pool)
+  {
+    munmap(data, size);
+    close(fd);
+    return NULL;
+  }
+
+  struct wl_buffer * buffer = wl_shm_pool_create_buffer(pool, 0,
+      bitmap->width, bitmap->height, stride, WL_SHM_FORMAT_ARGB8888);
+  wl_shm_pool_destroy(pool);
+  close(fd);
+
+  if (!buffer)
+  {
+    munmap(data, size);
+    return NULL;
+  }
+
+  struct WaylandCursorBuffer * entry = calloc(1, sizeof(*entry));
+  if (!entry)
+  {
+    wl_buffer_destroy(buffer);
+    munmap(data, size);
+    return NULL;
+  }
+
+  entry->buffer = buffer;
+  entry->data   = data;
+  entry->size   = size;
+  atomic_init(&entry->released, false);
+  entry->next = wlWm.guestCursorBuffers;
+  wlWm.guestCursorBuffers = entry;
+  wl_buffer_add_listener(buffer, &guestCursorBufferListener, entry);
+  return buffer;
+}
+
+static bool waylandApplyGuestCursor(bool visible)
+{
+  guestCursorBufferSweep();
+
+  if (!visible)
+  {
+    int bufferScale = wlWm.cursorScale > 0 ? wlWm.cursorScale : 1;
+    const int pixelScale = (int)lroundf(
+        wlWm.guestCursorImage.pixelScale > 0.0f ?
+          wlWm.guestCursorImage.pixelScale : 1.0f);
+    if (pixelScale > bufferScale)
+      bufferScale = pixelScale;
+
+    wlWm.cursor     = NULL;
+    wlWm.cursorHotX = 0;
+    wlWm.cursorHotY = 0;
+    wlWm.guestCursorBufScale      = bufferScale;
+    wlWm.guestCursorAppliedScale  = wlWm.guestCursorImage.scale;
+    wlWm.guestCursorAppliedRotate = wlWm.guestCursorImage.rotate;
+    wlWm.guestCursorShownVisible  = false;
+    wlWm.guestCursorApplied       = true;
+    wlWm.guestCursorDirty         = false;
+    if (wlWm.pointer)
+      wl_pointer_set_cursor(wlWm.pointer, wlWm.pointerEnterSerial,
+          NULL, 0, 0);
+    return true;
+  }
+
+  int bufferScale = wlWm.cursorScale > 0 ? wlWm.cursorScale : 1;
+  const int pixelScale = (int)lroundf(
+      wlWm.guestCursorImage.pixelScale > 0.0f ?
+        wlWm.guestCursorImage.pixelScale : 1.0f);
+  if (pixelScale > bufferScale)
+    bufferScale = pixelScale;
+
+  LG_DSCursorImage image = wlWm.guestCursorImage;
+  const float appliedScale = image.scale;
+  image.scale     *= (float)bufferScale;
+  image.pixelScale = 1.0f;
+
+  LG_CursorBitmap bitmap;
+  if (!lg_cursorBitmapBuild(&image, &bitmap))
+  {
+    DEBUG_ERROR("Failed to decode the guest cursor image");
+    return false;
+  }
+
+  struct wl_buffer * buffer = guestCursorBufferCreate(&bitmap);
+  if (!buffer)
+  {
+    lg_cursorBitmapFree(&bitmap);
+    return false;
+  }
+
+  if (!wlWm.guestCursorSurface)
+    wlWm.guestCursorSurface = wl_compositor_create_surface(
+        wlWm.compositor);
+  if (!wlWm.guestCursorSurface)
+  {
+    lg_cursorBitmapFree(&bitmap);
+    return false;
+  }
+
+  wl_surface_set_buffer_scale(wlWm.guestCursorSurface, bufferScale);
+  wl_surface_attach(wlWm.guestCursorSurface, buffer, 0, 0);
+  if (wl_proxy_get_version((struct wl_proxy *)wlWm.guestCursorSurface) >=
+      WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION)
+    wl_surface_damage_buffer(wlWm.guestCursorSurface, 0, 0,
+        bitmap.width, bitmap.height);
+  else
+    wl_surface_damage(wlWm.guestCursorSurface, 0, 0,
+        (bitmap.width  + bufferScale - 1) / bufferScale,
+        (bitmap.height + bufferScale - 1) / bufferScale);
+  wl_surface_commit(wlWm.guestCursorSurface);
+  wlWm.guestCursorBuffer = buffer;
+
+  const int hotspotX = (int)lroundf(
+      (float)bitmap.hotspotX / (float)bufferScale);
+  const int hotspotY = (int)lroundf(
+      (float)bitmap.hotspotY / (float)bufferScale);
+
+  wlWm.cursor                  = wlWm.guestCursorSurface;
+  wlWm.cursorHotX              = hotspotX;
+  wlWm.cursorHotY               = hotspotY;
+  wlWm.guestCursorBufScale      = bufferScale;
+  wlWm.guestCursorAppliedScale  = appliedScale;
+  wlWm.guestCursorAppliedRotate = image.rotate;
+  wlWm.guestCursorShownVisible  = true;
+  wlWm.guestCursorApplied       = true;
+  wlWm.guestCursorDirty         = false;
+
+  lg_cursorBitmapFree(&bitmap);
+
+  if (wlWm.pointer)
+    wl_pointer_set_cursor(wlWm.pointer, wlWm.pointerEnterSerial,
+        wlWm.cursor, wlWm.cursorHotX, wlWm.cursorHotY);
+  return true;
+}
+
+bool waylandSetGuestCursor(const LG_DSCursorImage * image)
+{
+  if (!image || !image->data ||
+      image->width <= 0 || image->height <= 0 || image->pitch <= 0)
+    return false;
+
+  if (image->type != LG_DS_CURSOR_COLOR &&
+      image->type != LG_DS_CURSOR_MONOCHROME &&
+      image->type != LG_DS_CURSOR_MASKED_COLOR)
+    return false;
+
+  const size_t size = (size_t)image->height * (size_t)image->pitch;
+  if (!size)
+    return false;
+
+  LG_LOCK(wlWm.guestCursorLock);
+  if (size > wlWm.guestCursorDataSize)
+  {
+    uint8_t * data = realloc(wlWm.guestCursorData, size);
+    if (!data)
+    {
+      LG_UNLOCK(wlWm.guestCursorLock);
+      DEBUG_ERROR("Failed to allocate the guest cursor image");
+      return false;
+    }
+
+    wlWm.guestCursorData     = data;
+    wlWm.guestCursorDataSize = size;
+  }
+
+  memcpy(wlWm.guestCursorData, image->data, size);
+  wlWm.guestCursorImage      = *image;
+  wlWm.guestCursorImage.data = wlWm.guestCursorData;
+  wlWm.guestCursorValid      = true;
+  wlWm.guestCursorDirty      = true;
+  LG_UNLOCK(wlWm.guestCursorLock);
+  return true;
+}
+
+static bool waylandShowGuestCursorLocked(bool show, bool visible, float scale,
+    float pixelScale, int rotate)
+{
+  wlWm.guestCursorVisible = visible;
+
+  if (!show)
+  {
+    if (!wlWm.guestCursorActive)
+      return true;
+
+    waylandSetPointerLocked(wlWm.cursorId);
+    return true;
+  }
+
+  if (!wlWm.guestCursorValid)
+    return false;
+
+  wlWm.guestCursorImage.scale      = scale;
+  wlWm.guestCursorImage.pixelScale = pixelScale;
+  wlWm.guestCursorImage.rotate     = rotate;
+
+  int bufferScale = wlWm.cursorScale > 0 ? wlWm.cursorScale : 1;
+  const int requestedPixelScale = (int)lroundf(
+      wlWm.guestCursorImage.pixelScale > 0.0f ?
+        wlWm.guestCursorImage.pixelScale : 1.0f);
+  if (requestedPixelScale > bufferScale)
+    bufferScale = requestedPixelScale;
+
+  const bool needsApply =
+    !wlWm.guestCursorActive ||
+    !wlWm.guestCursorApplied ||
+    wlWm.guestCursorDirty ||
+    wlWm.guestCursorShownVisible != visible ||
+    wlWm.guestCursorBufScale != bufferScale ||
+    wlWm.guestCursorAppliedScale != wlWm.guestCursorImage.scale ||
+    wlWm.guestCursorAppliedRotate != wlWm.guestCursorImage.rotate;
+
+  wlWm.guestCursorActive = true;
+  if (!needsApply)
+    return true;
+
+  MTRACE("guest show=%d visible=%d scale=%d dirty=%d",
+      show, visible, bufferScale, wlWm.guestCursorDirty);
+
+  if (!waylandApplyGuestCursor(visible))
+  {
+    wlWm.guestCursorActive = false;
+    return false;
+  }
+
+  return true;
+}
+
+bool waylandShowGuestCursor(bool show, bool visible, float scale,
+    float pixelScale, int rotate)
+{
+  LG_LOCK(wlWm.guestCursorLock);
+  const bool result = waylandShowGuestCursorLocked(show, visible, scale,
+      pixelScale, rotate);
+  LG_UNLOCK(wlWm.guestCursorLock);
+  return result;
 }

@@ -19,6 +19,7 @@
  */
 
 #include "interface/displayserver.h"
+#include "interface/cursor.h"
 
 #include "x11.h"
 #include "atoms.h"
@@ -30,6 +31,7 @@
 #include "resources/no-input-cursor/32.xcur.h"
 
 #include <string.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <sys/epoll.h>
 #include <errno.h>
@@ -442,6 +444,7 @@ static bool x11Init(const LG_DSInitParams params)
   memset(&x11, 0, sizeof(x11));
   x11InputInit(&x11.input, &inputSink, NULL);
   LG_LOCK_INIT(x11.pointerLock);
+  LG_LOCK_INIT(x11.guestCursorLock);
   atomic_init(&x11.captureActive, false);
   x11.eventSource         = params.eventSource;
   x11.xValuator           = -1;
@@ -878,6 +881,7 @@ static bool x11Init(const LG_DSInitParams params)
   }
 
   /* default to the square cursor */
+  x11.pointer = LG_POINTER_SQUARE;
   XDefineCursor(x11.display, x11.window, x11.cursors[LG_POINTER_SQUARE]);
 
   x11.xrandrSupported =
@@ -996,6 +1000,10 @@ static void x11Free(void)
   for(int i = 0; i < LG_POINTER_COUNT; ++i)
     if (x11.cursors[i])
       XFreeCursor(x11.display, x11.cursors[i]);
+
+  if (x11.guestCursor)
+    XFreeCursor(x11.display, x11.guestCursor);
+  free(x11.guestCursorData);
 
   LG_LOCK_FREE(x11.pointerLock);
   x11.wm->deinit();
@@ -2020,7 +2028,181 @@ static void x11GuestPointerUpdated(double x, double y, double localX, double loc
 
 static void x11SetPointer(LG_DSPointer pointer)
 {
+  LG_LOCK(x11.guestCursorLock);
+  x11.pointer = pointer;
+  if (x11.guestCursorActive)
+  {
+    x11.guestCursorActive  = false;
+    x11.guestCursorApplied = false;
+  }
   XDefineCursor(x11.display, x11.window, x11.cursors[pointer]);
+  LG_UNLOCK(x11.guestCursorLock);
+}
+
+static bool x11SetGuestCursor(const LG_DSCursorImage * image)
+{
+  if (!image || !image->data ||
+      image->width <= 0 || image->height <= 0 || image->pitch <= 0)
+    return false;
+
+  size_t size;
+  if (image->type == LG_DS_CURSOR_MONOCHROME)
+  {
+    if (image->height & 1)
+      return false;
+    size = (size_t)image->height * (size_t)image->pitch;
+  }
+  else if (image->type == LG_DS_CURSOR_COLOR ||
+      image->type == LG_DS_CURSOR_MASKED_COLOR)
+    size = (size_t)image->height * (size_t)image->pitch;
+  else
+    return false;
+
+  if (!size)
+    return false;
+
+  LG_LOCK(x11.guestCursorLock);
+  if (size > x11.guestCursorDataSize)
+  {
+    uint8_t * data = realloc(x11.guestCursorData, size);
+    if (!data)
+    {
+      LG_UNLOCK(x11.guestCursorLock);
+      DEBUG_ERROR("Failed to allocate the guest cursor image");
+      return false;
+    }
+
+    x11.guestCursorData     = data;
+    x11.guestCursorDataSize = size;
+  }
+
+  memcpy(x11.guestCursorData, image->data, size);
+  x11.guestCursorImage      = *image;
+  x11.guestCursorImage.data = x11.guestCursorData;
+  x11.guestCursorValid      = true;
+  x11.guestCursorDirty      = true;
+  LG_UNLOCK(x11.guestCursorLock);
+  return true;
+}
+
+static bool x11ApplyGuestCursor(bool visible)
+{
+  x11.guestCursorShownVisible = visible;
+
+  if (!visible)
+  {
+    XDefineCursor(x11.display, x11.window,
+        x11.cursors[LG_POINTER_NONE]);
+    x11.guestCursorApplied       = true;
+    x11.guestCursorDirty         = false;
+    x11.guestCursorAppliedScale  = x11.guestCursorImage.scale *
+      (x11.guestCursorImage.pixelScale > 0.0f ?
+        x11.guestCursorImage.pixelScale : 1.0f);
+    x11.guestCursorAppliedRotate = x11.guestCursorImage.rotate;
+    return true;
+  }
+
+  LG_DSCursorImage image = x11.guestCursorImage;
+  image.scale      *= image.pixelScale > 0.0f ? image.pixelScale : 1.0f;
+  image.pixelScale  = 1.0f;
+
+  LG_CursorBitmap bitmap;
+  if (!lg_cursorBitmapBuild(&image, &bitmap))
+  {
+    DEBUG_ERROR("Failed to decode the guest cursor image");
+    return false;
+  }
+
+  XcursorImage * cursor = XcursorImageCreate(bitmap.width, bitmap.height);
+  if (!cursor)
+  {
+    lg_cursorBitmapFree(&bitmap);
+    return false;
+  }
+
+  cursor->xhot = bitmap.hotspotX;
+  cursor->yhot = bitmap.hotspotY;
+  memcpy(cursor->pixels, bitmap.pixels,
+      (size_t)bitmap.width * (size_t)bitmap.height * sizeof(*cursor->pixels));
+  lg_cursorBitmapFree(&bitmap);
+
+  Cursor xcursor = XcursorImageLoadCursor(x11.display, cursor);
+  XcursorImageDestroy(cursor);
+  if (!xcursor)
+  {
+    DEBUG_ERROR("Failed to create the X11 guest cursor");
+    return false;
+  }
+
+  XDefineCursor(x11.display, x11.window, xcursor);
+  if (x11.guestCursor)
+    XFreeCursor(x11.display, x11.guestCursor);
+  x11.guestCursor = xcursor;
+
+  x11.guestCursorApplied       = true;
+  x11.guestCursorDirty         = false;
+  x11.guestCursorShownVisible  = true;
+  x11.guestCursorAppliedScale  = image.scale;
+  x11.guestCursorAppliedRotate = image.rotate;
+  return true;
+}
+
+static bool x11ShowGuestCursorLocked(bool show, bool visible, float scale,
+    float pixelScale, int rotate)
+{
+  x11.guestCursorVisible = visible;
+
+  if (!show)
+  {
+    if (!x11.guestCursorActive)
+      return true;
+
+    x11.guestCursorActive  = false;
+    x11.guestCursorApplied = false;
+    XDefineCursor(x11.display, x11.window,
+        x11.cursors[x11.pointer]);
+    return true;
+  }
+
+  if (!x11.guestCursorValid)
+    return false;
+
+  x11.guestCursorImage.scale      = scale;
+  x11.guestCursorImage.pixelScale = pixelScale;
+  x11.guestCursorImage.rotate     = rotate;
+
+  const float effectiveScale = x11.guestCursorImage.scale *
+    (x11.guestCursorImage.pixelScale > 0.0f ?
+      x11.guestCursorImage.pixelScale : 1.0f);
+  const bool needsApply =
+    !x11.guestCursorActive ||
+    !x11.guestCursorApplied ||
+    x11.guestCursorDirty ||
+    x11.guestCursorShownVisible != visible ||
+    x11.guestCursorAppliedScale != effectiveScale ||
+    x11.guestCursorAppliedRotate != x11.guestCursorImage.rotate;
+
+  x11.guestCursorActive = true;
+  if (!needsApply)
+    return true;
+
+  if (!x11ApplyGuestCursor(visible))
+  {
+    x11.guestCursorActive = false;
+    return false;
+  }
+
+  return true;
+}
+
+static bool x11ShowGuestCursor(bool show, bool visible, float scale,
+    float pixelScale, int rotate)
+{
+  LG_LOCK(x11.guestCursorLock);
+  const bool result = x11ShowGuestCursorLocked(show, visible, scale,
+      pixelScale, rotate);
+  LG_UNLOCK(x11.guestCursorLock);
+  return result;
 }
 
 static void x11PrintGrabError(const char * type, int dev, Status ret)
@@ -2326,6 +2508,8 @@ struct LG_DisplayServerOps LGDS_X11 =
   .getFramePeriod      = x11GetFramePeriod,
   .guestPointerUpdated = x11GuestPointerUpdated,
   .setPointer          = x11SetPointer,
+  .setGuestCursor      = x11SetGuestCursor,
+  .showGuestCursor     = x11ShowGuestCursor,
   .grabPointer         = x11GrabPointer,
   .ungrabPointer       = x11UngrabPointer,
   .isPointerGrabbed    = x11IsPointerGrabbed,

@@ -106,6 +106,8 @@ struct xkb_context;
 struct xkb_keymap;
 struct xkb_state;
 
+struct WaylandCursorBuffer;
+
 enum WaylandHDRPendingAction
 {
   WAYLAND_HDR_PENDING_NONE,
@@ -184,6 +186,23 @@ struct WaylandDSState
   struct wl_surface      * cursor;
   int                      cursorHotX;
   int                      cursorHotY;
+
+  struct wl_surface         * guestCursorSurface;
+  struct wl_buffer          * guestCursorBuffer;
+  struct WaylandCursorBuffer* guestCursorBuffers;
+  LG_Lock                     guestCursorLock;
+  LG_DSCursorImage            guestCursorImage;
+  uint8_t                   * guestCursorData;
+  size_t                      guestCursorDataSize;
+  bool                        guestCursorValid;
+  bool                        guestCursorActive;
+  bool                        guestCursorVisible;
+  bool                        guestCursorDirty;
+  bool                        guestCursorApplied;
+  bool                        guestCursorShownVisible;
+  int                         guestCursorBufScale;
+  float                       guestCursorAppliedScale;
+  int                         guestCursorAppliedRotate;
 
   struct wl_data_device_manager * dataDeviceManager;
 
@@ -363,6 +382,9 @@ void waylandCBInvalidate(void);
 bool waylandCursorInit(void);
 void waylandCursorFree(void);
 void waylandSetPointer(LG_DSPointer pointer);
+bool waylandSetGuestCursor(const LG_DSCursorImage * image);
+bool waylandShowGuestCursor(bool show, bool visible, float scale,
+    float pixelScale, int rotate);
 void waylandCursorScaleChange(void);
 
 // gl module

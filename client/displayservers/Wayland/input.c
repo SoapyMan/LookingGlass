@@ -511,7 +511,12 @@ static void handlePointerCapability(uint32_t capabilities)
     wlWm.pointer = wl_seat_get_pointer(wlWm.seat);
     wl_pointer_add_listener(wlWm.pointer, &pointerListener, NULL);
     LG_UNLOCK(wlWm.surfaceLock);
+    const bool guestCursor = wlWm.guestCursorActive;
     waylandSetPointer(wlWm.cursorId);
+    if (guestCursor)
+      waylandShowGuestCursor(true, wlWm.guestCursorVisible,
+          wlWm.guestCursorImage.scale, wlWm.guestCursorImage.pixelScale,
+          wlWm.guestCursorImage.rotate);
     ensureCapturePointer(false);
   }
 }
