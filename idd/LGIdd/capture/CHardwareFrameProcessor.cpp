@@ -659,7 +659,8 @@ bool CHardwareFrameProcessor::Publish(
   batch.prepared       = prepared;
   batch.candidateIndex = candidateIndex;
   const unsigned bytesPerPixel =
-    candidate.dstFormat.format == FRAME_TYPE_RGBA16F ? 8 : 4;
+    candidate.dstFormat.format == FRAME_TYPE_RGBA16F ? 8 :
+    candidate.dstFormat.format == FRAME_TYPE_BGR_32  ? 3 : 4;
   bool resourcesReady = true;
   for (unsigned i = 0; i < prepared.count; ++i)
   {

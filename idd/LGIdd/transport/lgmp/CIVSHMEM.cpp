@@ -128,7 +128,11 @@ bool CIVSHMEM::Init()
     return false;
   }
 
-  if (SetupDiEnumDeviceInterfaces(devInfoSet, &devInfoData, &GUID_DEVINTERFACE_IVSHMEM, 0, &devInterfaceData) == FALSE)
+  /* Use the interface for the selected IVSHMEM device, not the last device
+   * left over from the enumeration loop. Otherwise shmDevice=N is silently
+   * ignored and a different (often smaller) shared-memory device is mapped. */
+  if (SetupDiEnumDeviceInterfaces(devInfoSet, &device->devInfoData,
+        &GUID_DEVINTERFACE_IVSHMEM, 0, &devInterfaceData) == FALSE)
   {
     DEBUG_ERROR_HR(GetLastError(), "SetupDiEnumDeviceInterfaces");
     SetupDiDestroyDeviceInfoList(devInfoSet);

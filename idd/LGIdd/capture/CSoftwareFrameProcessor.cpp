@@ -276,7 +276,8 @@ bool CSoftwareFrameProcessor::Submit(const FrameSubmission& submission)
       copyDirtyRects, &nbCopyDirtyRects);
 
     const unsigned bytesPerPixel =
-      dstFormat.format == FRAME_TYPE_RGBA16F ? 8 : 4;
+      dstFormat.format == FRAME_TYPE_RGBA16F ? 8 :
+      dstFormat.format == FRAME_TYPE_BGR_32  ? 3 : 4;
     const uint64_t copyStart = CFrameScheduler::Nanotime();
     fbRes->SetTiming(
       submission.captureTime, submission.postProcessStart, copyStart);
