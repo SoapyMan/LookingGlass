@@ -118,6 +118,7 @@ struct Inst
   struct DesktopDamage desktopDamage[DESKTOP_DAMAGE_COUNT];
   unsigned int         desktopDamageIdx;
   LG_Lock              desktopDamageLock;
+  bool                 frameSkipped; // only accessed by the frame thread
 
   bool         hasBufferAge;
   struct Rect  overlayHistory[DESKTOP_DAMAGE_COUNT][MAX_OVERLAY_RECTS + 1];
@@ -841,11 +842,20 @@ static bool egl_onFrame(LG_Renderer * renderer,
   struct Inst * this = UPCAST(struct Inst, renderer);
   egl_stateCheckShared();
 
+  /* The damage of a skipped frame was never applied, and the damage of this
+   * frame is relative to it. Perform a full update or the area that changed in
+   * the skipped frame would retain stale content. */
+  if (unlikely(this->frameSkipped))
+  {
+    damageRects      = NULL;
+    damageRectsCount = 0;
+  }
+
   const uint64_t start      = nanotime();
   uint64_t       waitTimeNs = 0;
   if (unlikely(!egl_desktopUpdate(
           this->desktop, frame, frameToken, dmaFd,
-          damageRects, damageRectsCount, &waitTimeNs,
+          damageRects, damageRectsCount, &waitTimeNs, &this->frameSkipped,
           releaseFn, releaseOpaque, releaseHandle)))
   {
     DEBUG_INFO("Failed to to update the desktop");

@@ -232,12 +232,19 @@ static bool sendFrame(CaptureResult result, bool * restart)
   CaptureFrame frame = { 0 };
   bool repeatFrame = false;
 
-  //wait until there is room in the queue
+  // Wait until there is room in the queue. While it is full the client may
+  // still be reading the next buffer so it must not be touched. The LGMP timer
+  // drops stalled clients, which bounds this wait, unless the timer has failed
+  // in which case return so that the main loop can recover.
   while(app.state == APP_STATE_RUNNING &&
       lgmpHostQueuePending(app.frameQueue) == LGMP_Q_FRAME_LEN)
   {
-    usleep(1);
-    continue;
+    if (atomic_load(&app.lgmpTimerState) != LGMP_TIMER_STATE_OK)
+    {
+      usleep(1000);
+      return true;
+    }
+    usleep(100);
   }
 
   if (app.state != APP_STATE_RUNNING)
@@ -587,12 +594,14 @@ bool captureGetPointerBuffer(void ** data, uint32_t * size)
 
 static void postPointer(uint32_t flags, PLGMPMemory mem)
 {
+  // as with sendFrame, the LGMP timer bounds this wait unless it has failed
   LGMP_STATUS status;
   while ((status = lgmpHostQueuePost(app.pointerQueue, flags, mem)) != LGMP_OK)
   {
-    if (status == LGMP_ERR_QUEUE_FULL)
+    if (status == LGMP_ERR_QUEUE_FULL &&
+        atomic_load(&app.lgmpTimerState) == LGMP_TIMER_STATE_OK)
     {
-      usleep(1);
+      usleep(100);
       continue;
     }
 

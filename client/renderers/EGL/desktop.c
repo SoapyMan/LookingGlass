@@ -384,9 +384,11 @@ bool egl_desktopUpdate(EGL_Desktop * desktop,
     const KVMFRFrameBuffer * frame,
     LG_RendererFrameToken frameToken, int dmaFd,
     const KVMFRFrameDamageRect * damageRects, int damageRectsCount,
-    uint64_t * waitTimeNs, LG_FrameReleaseFn releaseFn,
+    uint64_t * waitTimeNs, bool * skipped, LG_FrameReleaseFn releaseFn,
     void * releaseOpaque, uint64_t releaseHandle)
 {
+  *skipped = false;
+
   /*
    * Both the DMA and staged upload paths need a complete frame. Do this
    * before selecting either path so a producer that is still filling an
@@ -396,6 +398,7 @@ bool egl_desktopUpdate(EGL_Desktop * desktop,
   if (unlikely(!framebuffer_wait_timed(
           frame, desktop->texture->format.dataSize, waitTimeNs)))
   {
+    *skipped = true;
     if (releaseFn)
       releaseFn(releaseOpaque, releaseHandle);
     return true;
