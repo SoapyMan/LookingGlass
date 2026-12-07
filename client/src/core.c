@@ -721,18 +721,10 @@ static int systemCursorRotate(void)
 
 static float systemCursorScale(void)
 {
-  if (g_state.dstRect.w <= 0 || g_state.dstRect.h <= 0 ||
-      g_state.srcSize.x <= 0 || g_state.srcSize.y <= 0)
-    return 1.0f;
-
-  const int srcWidth  = systemCursorRotate() & 1 ?
-    g_state.srcSize.y : g_state.srcSize.x;
-  const int srcHeight = systemCursorRotate() & 1 ?
-    g_state.srcSize.x : g_state.srcSize.y;
-
-  const float scaleX = (float)g_state.dstRect.w / (float)srcWidth;
-  const float scaleY = (float)g_state.dstRect.h / (float)srcHeight;
-  return scaleX < scaleY ? scaleX : scaleY;
+  /* The native cursor is an OS-level sprite, not part of the guest
+   * framebuffer. Keep the guest cursor's own pixel size instead of scaling
+   * it with the viewport. HiDPI is handled separately through pixelScale. */
+  return 1.0f;
 }
 
 bool core_setGuestCursorImage(const LG_RendererCursor type,
