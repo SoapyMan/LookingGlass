@@ -232,13 +232,13 @@ static bool sendFrame(CaptureResult result, bool * restart)
   CaptureFrame frame = { 0 };
   bool repeatFrame = false;
 
-  //wait until there is room in the queue
+  // Wait briefly for room in the queue, but never spin indefinitely: a
+  // stalled or disconnected client must not turn the guest into a busy loop.
+  const uint64_t queueWaitStart = microtime();
   while(app.state == APP_STATE_RUNNING &&
-      lgmpHostQueuePending(app.frameQueue) == LGMP_Q_FRAME_LEN)
-  {
-    usleep(1);
-    continue;
-  }
+      lgmpHostQueuePending(app.frameQueue) == LGMP_Q_FRAME_LEN &&
+      microtime() - queueWaitStart < 100000)
+    usleep(100);
 
   if (app.state != APP_STATE_RUNNING)
     return false;
@@ -587,18 +587,26 @@ bool captureGetPointerBuffer(void ** data, uint32_t * size)
 
 static void postPointer(uint32_t flags, PLGMPMemory mem)
 {
-  LGMP_STATUS status;
-  while ((status = lgmpHostQueuePost(app.pointerQueue, flags, mem)) != LGMP_OK)
+  /* Bound the retry loop for the same reason as sendFrame: a client that is
+   * not consuming pointer messages must not peg the guest CPU forever. */
+  for (unsigned attempt = 0; attempt < 1000; ++attempt)
   {
-    if (status == LGMP_ERR_QUEUE_FULL)
+    const LGMP_STATUS status =
+      lgmpHostQueuePost(app.pointerQueue, flags, mem);
+    if (status == LGMP_OK)
+      return;
+
+    if (status != LGMP_ERR_QUEUE_FULL)
     {
-      usleep(1);
-      continue;
+      DEBUG_ERROR("lgmpHostQueuePost Failed (Pointer): %s",
+          lgmpStatusString(status));
+      return;
     }
 
-    DEBUG_ERROR("lgmpHostQueuePost Failed (Pointer): %s", lgmpStatusString(status));
-    break;
+    usleep(100);
   }
+
+  DEBUG_WARN("Dropping pointer update: LGMP pointer queue is full");
 }
 
 static void sendPointer(bool newClient)

@@ -1837,6 +1837,49 @@ static bool lgmp_frameSerialNewer(uint32_t lhs, uint32_t rhs)
     (uint32_t)(lhs - rhs) < UINT32_C(0x80000000);
 }
 
+static bool lgmp_frameTimingReady(const KVMFRFrame * frame);
+
+static bool lgmp_framePublished(const struct LGMPFrameMessage * message)
+{
+  if (!message->message.mem || !message->frame ||
+      message->frame->offset < sizeof(KVMFRFrame) ||
+      !message->dataSize)
+    return false;
+
+  /* KVMFRFrameBuffer starts with its write-position field. The producer
+   * zeroes it when preparing the frame and writes the final size only after
+   * all framebuffer writes have landed. */
+  const KVMFRFrameBuffer * framebuffer = (const KVMFRFrameBuffer *)
+    ((const uint8_t *)message->message.mem + message->frame->offset);
+  if (__atomic_load_n(
+        (const volatile uint32_t *)&framebuffer->wp, __ATOMIC_ACQUIRE) >=
+      message->dataSize)
+    return true;
+
+  /* Legacy producers do not maintain the write position, they publish the
+   * completed frame by setting the timing tail instead. */
+  return lgmp_frameTimingReady(message->frame);
+}
+
+static bool lgmp_waitFramePublished(struct LGMPFrameMessage * message)
+{
+  for (unsigned i = 0; i < LGMP_TIMING_SPIN_COUNT; ++i)
+    if (lgmp_framePublished(message))
+      return true;
+
+  /* A GPU copy can take a few milliseconds under load. Give it a short,
+   * bounded grace period rather than waiting indefinitely: a late frame is
+   * better discarded than composited from half-written shared memory. */
+  for (unsigned i = 0; i < 64; ++i)
+  {
+    nsleep(50000);
+    if (lgmp_framePublished(message))
+      return true;
+  }
+
+  return false;
+}
+
 static bool lgmp_frameMessageHasMatchingDeadline(
     const struct LGMPFrameMessage * message)
 {
@@ -2047,6 +2090,17 @@ static LG_TransportStatus lgmp_nextFrameLocked(LG_Transport * this,
     return done == LG_TRANSPORT_OK ? LG_TRANSPORT_TIMEOUT : done;
   }
   if (equalSerial && !selected->owner)
+  {
+    const LG_TransportStatus done = lgmp_doneFrameMessage(selected);
+    return done == LG_TRANSPORT_OK ? LG_TRANSPORT_TIMEOUT : done;
+  }
+
+  /* The producer publishes the frame header before the GPU copy into the
+   * shared framebuffer has completed, and only writes the write-position
+   * tail once the framebuffer is ready. Wait for that publication tail before
+   * exposing the frame to the renderer, otherwise damage rects can be applied
+   * to partially written data, showing stripes or pixels from older frames. */
+  if (!lgmp_waitFramePublished(selected))
   {
     const LG_TransportStatus done = lgmp_doneFrameMessage(selected);
     return done == LG_TRANSPORT_OK ? LG_TRANSPORT_TIMEOUT : done;
